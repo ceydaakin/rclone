@@ -530,6 +530,9 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options [
 		wrappedIn = io.TeeReader(wrappedIn, hasher)
 		// wrap the accounting back on
 		wrappedIn = wrap(wrappedIn)
+		// ask backends which hash while uploading (eg local) for ht
+		// so reading o.Hash below doesn't re-read the object
+		options = append(options[:len(options):len(options)], &fs.HashesOption{Hashes: hash.NewHashSet(ht)})
 	}
 
 	// Transfer the data

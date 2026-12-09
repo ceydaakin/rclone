@@ -103,6 +103,38 @@ func TestObjectInfoHashOverrideRemoteNotObject(t *testing.T) {
 	assert.Equal(t, "", gotHash)
 }
 
+// Test put asks the underlying Put to compute the verification hash
+// while uploading, so it doesn't need to read the object back
+func TestPutPassesHashesOption(t *testing.T) {
+	ctx := context.Background()
+	localFs := makeTempLocalFs(t)
+	enc, err := NewNameEncoding("base32")
+	require.NoError(t, err)
+	c, err := newCipher(NameEncryptionStandard, "", "", true, enc)
+	require.NoError(t, err)
+	f := &Fs{Fs: localFs, cipher: c}
+	ht := localFs.Hashes().GetOne()
+	require.NotEqual(t, hash.None, ht)
+
+	var gotHashes hash.Set
+	put := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+		for _, option := range options {
+			if x, ok := option.(*fs.HashesOption); ok {
+				gotHashes = x.Hashes
+			}
+		}
+		return localFs.Put(ctx, in, src, options...)
+	}
+	contents := random.String(100)
+	src := object.NewStaticObjectInfo("file", time.Now(), int64(len(contents)), true, nil, nil)
+	obj, err := f.put(ctx, bytes.NewBufferString(contents), src, nil, put)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, obj.Remove(ctx))
+	})
+	assert.Equal(t, hash.NewHashSet(ht), gotHashes)
+}
+
 func testComputeHash(t *testing.T, f *Fs) {
 	var (
 		contents = random.String(100)
