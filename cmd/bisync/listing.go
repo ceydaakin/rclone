@@ -540,6 +540,7 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 	}
 
 	ci := fs.GetConfig(ctx)
+	hashTypesDiffer := srcList.hash != dstList.hash && dstList.hash != hash.None
 	updateLists := func(side string, winners, list *fileList) {
 		for _, queueFile := range queue.ToList() {
 			if !winners.has(queueFile) && list.has(queueFile) && !errors.has(queueFile) {
@@ -565,7 +566,15 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 					}
 				}
 
-				list.put(queueFile, new.size, new.time, new.hash, new.id, new.flags)
+				hashVal := new.hash
+				if side == "dst" && hashTypesDiffer {
+					// the winner's hash is of the src hash type, so read the dst hash on recheck
+					hashVal = ""
+					if err := filterRecheck.AddFile(queueFile); err != nil {
+						fs.Debugf(queueFile, "error adding file to recheck filter: %v", err)
+					}
+				}
+				list.put(queueFile, new.size, new.time, hashVal, new.id, new.flags)
 				fs.Debugf(nil, "decision: copied to %s: %v", side, queueFile)
 			} else {
 				fs.Debugf(queueFile, "file in queue but missing from %s transfers", side)

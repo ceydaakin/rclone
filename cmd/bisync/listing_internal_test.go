@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,5 +111,93 @@ func TestBisyncCloseModtimes(t *testing.T) {
 		require.NoError(t, run(false))
 		assert.True(t, fileTime(t, path1).Equal(listingTime(t, path1, 1)), "Path1 listing has %v, file has %v", listingTime(t, path1, 1), fileTime(t, path1))
 		assert.True(t, fileTime(t, path2).Equal(listingTime(t, path1, 2)), "Path2 listing has %v, file has %v", listingTime(t, path1, 2), fileTime(t, path2))
+	})
+}
+
+// Test that each listing stores its own side's hash when Path1 and Path2 have no hash type in common
+func TestBisyncListingHashTypes(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	ctx := context.Background()
+	modtime := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	newRun := func(t *testing.T) (path1, path2 string, run func(resync bool) error) {
+		// t.TempDir includes the test name, which makes the listing names too long
+		dir, err := os.MkdirTemp("", "bisync")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		path1, path2 = filepath.Join(dir, "path1"), filepath.Join(dir, "path2")
+		workdir := filepath.Join(dir, "workdir")
+		for _, path := range []string{path1, path2} {
+			require.NoError(t, os.Mkdir(path, 0o755))
+		}
+		run = func(resync bool) error {
+			// chunker over local makes each side support a single, different hash type
+			f1, err := fs.NewFs(ctx, ":chunker,hash_type=md5,remote='"+path1+"':")
+			require.NoError(t, err)
+			f2, err := fs.NewFs(ctx, ":chunker,hash_type=sha1,remote='"+path2+"':")
+			require.NoError(t, err)
+			return Bisync(ctx, f1, f2, &Options{Workdir: workdir, Resync: resync, CompareFlag: "size,checksum", CheckSync: CheckSyncTrue, MaxDelete: DefaultMaxDelete})
+		}
+		return path1, path2, run
+	}
+	writeFile := func(t *testing.T, path, name, content string) {
+		file := filepath.Join(path, name)
+		require.NoError(t, os.WriteFile(file, []byte(content), 0o644))
+		require.NoError(t, os.Chtimes(file, modtime, modtime))
+	}
+	// listingHashes returns the hash recorded for each file in the listing for path (1 or 2)
+	listingHashes := func(t *testing.T, path1 string, path int) map[string]string {
+		listings, err := filepath.Glob(filepath.Join(filepath.Dir(path1), "workdir", "*.path"+string(rune('0'+path))+".lst"))
+		require.NoError(t, err)
+		require.Len(t, listings, 1)
+		data, err := os.ReadFile(listings[0])
+		require.NoError(t, err)
+		hashes := map[string]string{}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 6 && !strings.HasPrefix(line, "#") {
+				hashes[strings.Trim(fields[5], `"`)] = fields[2]
+			}
+		}
+		return hashes
+	}
+	fileHashes := func(t *testing.T, path string, ht hash.Type) map[string]string {
+		entries, err := os.ReadDir(path)
+		require.NoError(t, err)
+		hashes := map[string]string{}
+		for _, entry := range entries {
+			data, err := os.ReadFile(filepath.Join(path, entry.Name()))
+			require.NoError(t, err)
+			sum, err := hash.StreamTypes(strings.NewReader(string(data)), hash.NewHashSet(ht))
+			require.NoError(t, err)
+			hashes[entry.Name()] = ht.String() + ":" + sum[ht]
+		}
+		return hashes
+	}
+	checkListings := func(t *testing.T, path1, path2 string) {
+		assert.Equal(t, fileHashes(t, path1, hash.MD5), listingHashes(t, path1, 1))
+		assert.Equal(t, fileHashes(t, path2, hash.SHA1), listingHashes(t, path1, 2))
+	}
+
+	t.Run("resync", func(t *testing.T) {
+		path1, path2, run := newRun(t)
+		writeFile(t, path1, "file1.txt", "path1")
+		writeFile(t, path2, "file2.txt", "path2")
+		require.NoError(t, run(true))
+		checkListings(t, path1, path2)
+		require.NoError(t, run(false))
+	})
+
+	t.Run("conflict", func(t *testing.T) {
+		path1, path2, run := newRun(t)
+		writeFile(t, path1, "file1.txt", "original")
+		writeFile(t, path1, "file2.txt", "unchanged") // avoids the all files changed safety abort
+		require.NoError(t, run(true))
+		writeFile(t, path1, "file1.txt", "path1 edit")
+		writeFile(t, path2, "file1.txt", "path2 edit, longer")
+		require.NoError(t, run(false))
+		checkListings(t, path1, path2)
+		require.NoError(t, run(false))
 	})
 }
